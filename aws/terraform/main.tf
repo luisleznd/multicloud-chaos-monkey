@@ -14,6 +14,7 @@ variable "leashed" { default = "true" }
 variable "slack_webhook_url" { default = "" }
 variable "teams_webhook_url" { default = "" }
 variable "pagerduty_routing_key" { default = "" }
+variable "ecs_cluster" { default = "" }
 
 provider "aws" { region = var.aws_region }
 data "aws_caller_identity" "current" {}
@@ -43,10 +44,15 @@ resource "aws_iam_role_policy" "chaos_guardrails" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
-      { Effect = "Allow", Action = ["ec2:DescribeInstances", "autoscaling:DescribeAutoScalingGroups"], Resource = "*" },
+      { Effect = "Allow", Action = ["ec2:DescribeInstances", "autoscaling:DescribeAutoScalingGroups", "ecs:ListClusters", "ecs:ListTasks", "ecs:DescribeTasks", "ecs:DescribeServices"], Resource = "*" },
       {
         Effect = "Allow", Action = ["ec2:TerminateInstances"],
         Resource = "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:instance/*",
+        Condition = { StringEquals = { "aws:ResourceTag/chaos-enabled" = "true" } }
+      },
+      {
+        Effect = "Allow", Action = ["ecs:StopTask"],
+        Resource = "arn:aws:ecs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:task/*",
         Condition = { StringEquals = { "aws:ResourceTag/chaos-enabled" = "true" } }
       },
       { Effect = "Allow", Action = ["ssm:SendCommand"], Resource = "arn:aws:ssm:${var.aws_region}::document/AWS-RunShellScript" },
@@ -82,6 +88,7 @@ resource "aws_lambda_function" "chaos_monkey" {
       MAX_BLAST_PERCENT     = "25"
       STRESS_LEVEL          = "1"
       STEALTH_MODE          = "false"
+      ECS_CLUSTER           = var.ecs_cluster
       SLACK_WEBHOOK_URL     = var.slack_webhook_url
       TEAMS_WEBHOOK_URL     = var.teams_webhook_url
       PAGERDUTY_ROUTING_KEY = var.pagerduty_routing_key

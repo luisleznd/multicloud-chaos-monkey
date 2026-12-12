@@ -5,6 +5,7 @@ Description: Serverless AWS Chaos Monkey
 Parameters:
   OperatorTimezone: { Type: String, Default: America/Cancun }
   Leashed: { Type: String, Default: "true" }
+  EcsCluster: { Type: String, Default: "" }
 
 Resources:
   ChaosMonkeyFunction:
@@ -23,15 +24,21 @@ Resources:
           WINDOW_END: "16:00"
           MIN_HEALTHY_INSTANCES: "2"
           MAX_BLAST_PERCENT: "25"
+          ECS_CLUSTER: !Ref EcsCluster
       Policies:
         - Version: '2012-10-17'
           Statement:
             - Effect: Allow
-              Action: [ec2:DescribeInstances, autoscaling:DescribeAutoScalingGroups]
+              Action: [ec2:DescribeInstances, autoscaling:DescribeAutoScalingGroups, ecs:ListClusters, ecs:ListTasks, ecs:DescribeTasks, ecs:DescribeServices]
               Resource: '*'
             - Effect: Allow
               Action: [ec2:TerminateInstances, ssm:SendCommand]
               Resource: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+              Condition:
+                StringEquals: { aws:ResourceTag/chaos-enabled: 'true' }
+            - Effect: Allow
+              Action: [ecs:StopTask]
+              Resource: !Sub 'arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task/*'
               Condition:
                 StringEquals: { aws:ResourceTag/chaos-enabled: 'true' }
             - Effect: Allow
