@@ -78,14 +78,14 @@
     if (status.leashed) {
       els.leashBadge.textContent = "LEASHED (DRY-RUN)";
       els.leashBadge.className = "badge badge-amber";
-      els.killSwitchBtn.textContent = "Emergency Kill Switch: Leashed";
+      els.killSwitchBtn.textContent = "Safety Leash: On";
       els.killSwitchBtn.className = "btn btn-kill-switch safe";
       els.runDrillBtn.textContent = "Run Dry-Run Drill";
       els.runDrillBtn.className = "btn btn-primary-dry";
     } else {
       els.leashBadge.textContent = "LIVE ARMED";
       els.leashBadge.className = "badge badge-crimson";
-      els.killSwitchBtn.textContent = "ENGAGE KILL SWITCH (LEASH NOW)";
+      els.killSwitchBtn.textContent = "Enable Dry-Run Leash";
       els.killSwitchBtn.className = "btn btn-kill-switch";
       els.runDrillBtn.textContent = "Execute LIVE Chaos Drill";
       els.runDrillBtn.className = "btn btn-primary-live";
@@ -254,8 +254,10 @@
       renderStatus(status);
       const targetsData = await api("/api/targets");
       renderTargets(targetsData.targets);
+      return true;
     } catch (err) {
       setFeedback(err.message, "error");
+      return false;
     }
   }
 
@@ -307,9 +309,10 @@
     pushConfig({ max_blast_percent: Number(els.inputMaxBlast.value) });
   });
 
-  els.killSwitchBtn.addEventListener("click", () => {
-    pushConfig({ leashed: true });
-    setFeedback("Emergency Kill Switch engaged: LEASHED=true (all drills restricted to dry-run).", "skipped");
+  els.killSwitchBtn.addEventListener("click", async () => {
+    if (await pushConfig({ leashed: true })) {
+      setFeedback("New dashboard drills are dry runs. In-flight work is not canceled.", "skipped");
+    }
   });
 
   els.runDrillBtn.addEventListener("click", async () => {
