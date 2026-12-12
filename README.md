@@ -1,5 +1,11 @@
 # Multi-Cloud Chaos Monkey & GameDay Suite
 
+Are you part of SRE or Infra and it's your job to make people join triage calls? Are you sadistic and enjoy making engineers cry over an incident late on Friday or add them to oncall on their birthday weekend?
+
+This is for you, or not... Test the teams capability and response by fabricating incidents on production infra to jump scsare the team. No better way to improve than with reps.
+
+I made this tool as a secure way to test my teams on their skill at coordinating and resolving a prod outage as quickly as possible. This lets us practice for when the real thing happens.
+
 Serverless chaos engineering suite for **AWS (EC2, ASG & ECS), GCP, Azure, and OCI** featuring:
 - **Reversible Tagging:** Opt EC2/VM instances and ECS tasks in/out safely (`chaos-enabled=true`).
 - **Blast Radius Guardrails:** `MIN_HEALTHY_INSTANCES` (for ASG & ECS Services) and `MAX_BLAST_PERCENT` enforcement.
