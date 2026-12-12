@@ -8,8 +8,8 @@ The **Multi-Cloud Chaos Monkey** is a serverless, event-driven fault-injection f
 
 - **Zero-Idle-Cost Serverless Execution:** Runs via AWS Lambda, GCP Cloud Run Functions, Azure Functions, and OCI Functions.
 - **Reversible Opt-In Targeting:** EC2/VM instances and AWS ECS tasks are enrolled or removed dynamically using `chaos-enabled=true`.
-- **Strict Blast-Radius Guardrails:** `MIN_HEALTHY_INSTANCES` (enforced across AWS ASGs, AWS ECS Services, GCP MIGs, Azure VMSS, and OCI pools) and `MAX_BLAST_PERCENT` prevent cascading outages.
-- **Interactive Control Plane Dashboard:** Local zero-dependency web console (`./chaos-cli dashboard`) for safe GameDay dry-runs, fleet opt-in toggling, emergency kill switch, and live scorecard grading.
+- **Blast-Radius Guardrails:** AWS checks ASG and ECS service health and limits blast radius with `MIN_HEALTHY_INSTANCES` and `MAX_BLAST_PERCENT`. The other providers check the size of their eligible VM lists.
+- **Interactive Control Plane Dashboard:** Local zero-dependency web console (`./chaos-cli dashboard`) for safe GameDay dry-runs, fleet opt-in toggling, dry-run leash for future dashboard drills, and live scorecard grading.
 - **Keyless CI/CD Execution (OIDC):** GitHub Actions authenticates to all four cloud providers using OpenID Connect (OIDC).
 
 ## 2. Fault Catalog & Steppable Stress Levels
@@ -22,16 +22,21 @@ Supported AWS faults: `termination` (EC2/ASG), `ecs_kill` (ECS Fargate/EC2 tasks
 | **Level 3** | High | ~75% | 500 ms | 5% | 180 sec | 3 × 100 sec gaps |
 | **Level 4** | Critical | 100% | 1,000 ms | 15% | 240 sec | 3 × 200 sec gaps |
 
+GCP and OCI only accept on-demand `termination` requests with no stress level or cluster. Unsupported requests fail before target discovery. An empty request retains scheduled termination behavior. Azure's timer-triggered function does not accept on-demand drills from the CLI.
+
 ### AWS ECS Service Guardrails (`ecs_kill`)
 - Discovers `RUNNING` tasks across all clusters (or scoped via `ECS_CLUSTER` / `--cluster`) tagged `chaos-enabled=true`.
 - Checks `ecs:DescribeServices` for service-backed tasks and tracks pending batch stops so `runningCount - pending_stops - 1 >= MIN_HEALTHY_INSTANCES` is strictly enforced.
 - IAM policies in Terraform and SAM restrict `ecs:StopTask` to tasks bearing `aws:ResourceTag/chaos-enabled = "true"`.
 
-## 3. Emergency Kill Switch Procedure
-1. **Via Web Dashboard:** Click **ENGAGE KILL SWITCH (LEASH NOW)** in the header (`POST /api/leash` with `{"leashed": true}`).
-2. **Via CLI:** `./chaos-cli leash aws true --timezone America/Cancun`
-3. **Via Cloud Console:** Set `LEASHED=true` in the serverless function environment variables.
-4. **Via Target Untagging:** `./chaos-cli tag <cloud> disable <instance-id>` (or `./chaos-cli tag aws ecs-disable <task-arn>`).
+## 3. Enable Dry-Run for Future Drills
+
+This control does not interrupt an in-progress drill, cancel SSM commands already sent, or reverse completed actions. If a live exercise has gone wrong, follow your incident runbook to contain the current impact separately.
+
+1. **Web dashboard:** Click **Enable Dry-Run Leash** (`POST /api/leash` with `{"leashed": true}`). This only changes the dashboard process, not any deployed cloud function.
+2. **AWS CLI wrapper:** `./chaos-cli leash aws true`. It reads and preserves the existing Lambda environment, checks for concurrent changes using the configuration revision, and waits for the update. Pass `--function-name` for a nondefault Lambda and `--timezone` only to change its timezone. The caller needs permission to read and update the function configuration.
+3. **Cloud console:** Set `LEASHED=true` on the deployed function for subsequent invocations.
+4. **Remove targets from future selection:** `./chaos-cli tag <cloud> disable <instance-id>` (or `./chaos-cli tag aws ecs-disable <task-arn>`).
 
 ## 4. Post-Incident GameDay Scorecard (100 Points Total)
 | Category | Target Benchmark | Actual Result | Score (0–25) |
