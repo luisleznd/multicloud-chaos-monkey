@@ -1,0 +1,16 @@
+# Copy this file to terraform.tfvars and set your project's selected Region.
+# Confirm your Region in AWS Settings > View all projects > Overview > Additional Info > Region.
+aws_region = "us-east-1"
+
+# Optional overrides:
+# name_prefix           = "chaos-sandbox"
+# ec2_instance_type     = "t3.micro"
+# asg_desired_capacity  = 3
+# enable_ecs            = true
+# ecs_desired_count     = 3
+# deploy_chaos_monkey   = true
+# leashed               = "true"
+# operator_timezone     = "America/Cancun"
+# window_start          = "09:00"
+# window_end            = "16:00"
+# allow_weekends        = "false" # Set to "true" (and optionally widen window_start/window_end) for weekend sandbox runs

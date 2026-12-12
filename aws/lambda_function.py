@@ -28,9 +28,10 @@ def is_within_business_hours() -> tuple[bool, str]:
     tz_name = os.environ.get("OPERATOR_TIMEZONE", "America/Cancun")
     start_str = os.environ.get("WINDOW_START", "09:00")
     end_str = os.environ.get("WINDOW_END", "16:00")
+    allow_weekends = os.environ.get("ALLOW_WEEKENDS", "false").lower() == "true"
 
     now = datetime.now(ZoneInfo(tz_name))
-    if now.weekday() >= 5:
+    if not allow_weekends and now.weekday() >= 5:
         return False, f"Weekend in {tz_name} ({now.strftime('%A %H:%M')})"
 
     start_h, start_m = map(int, start_str.split(":"))
@@ -132,6 +133,27 @@ def get_ecs_targets(cluster_filter: str | None = None) -> list[dict]:
                 })
     return targets
 
+def count_running_instances(instance_ids: list[str]) -> int:
+    """Count how many of the given EC2 instance IDs are currently in the 'running' state."""
+    running = 0
+    for idx in range(0, len(instance_ids), 100):
+        chunk = instance_ids[idx:idx + 100]
+        kwargs: dict = {
+            "Filters": [
+                {"Name": "instance-id", "Values": chunk},
+                {"Name": "instance-state-name", "Values": ["running"]},
+            ]
+        }
+        while True:
+            resp = ec2.describe_instances(**kwargs)
+            for res in resp.get("Reservations", []):
+                running += len(res.get("Instances", []))
+            next_token = resp.get("NextToken")
+            if not next_token:
+                break
+            kwargs["NextToken"] = next_token
+    return running
+
 def is_safe_to_terminate(target: dict, min_healthy: int) -> tuple[bool, str]:
     asg_name = target.get("asg")
     if not asg_name:
@@ -139,10 +161,19 @@ def is_safe_to_terminate(target: dict, min_healthy: int) -> tuple[bool, str]:
     groups = autoscaling.describe_auto_scaling_groups(AutoScalingGroupNames=[asg_name]).get("AutoScalingGroups", [])
     if not groups:
         return True, "ASG not found"
-    healthy = sum(1 for i in groups[0].get("Instances", []) if i["LifecycleState"] == "InService" and i["HealthStatus"] == "Healthy")
+    in_service = [
+        i for i in groups[0].get("Instances", [])
+        if i.get("LifecycleState") == "InService" and i.get("HealthStatus") == "Healthy"
+    ]
+    # Cross-check live EC2 'running' state because Auto Scaling LifecycleState lags ~15-60s behind ec2:TerminateInstances.
+    in_service_ids = [i["InstanceId"] for i in in_service if i.get("InstanceId")]
+    if in_service_ids:
+        healthy = count_running_instances(in_service_ids) + (len(in_service) - len(in_service_ids))
+    else:
+        healthy = len(in_service)
     if healthy - 1 < min_healthy:
-        return False, f"Blast radius guard: ASG `{asg_name}` has {healthy} healthy instances (min={min_healthy})"
-    return True, f"ASG `{asg_name}` healthy count {healthy} -> {healthy - 1}"
+        return False, f"Blast radius guard: ASG `{asg_name}` has {healthy} healthy running instances (min={min_healthy})"
+    return True, f"ASG `{asg_name}` healthy running count {healthy} -> {healthy - 1}"
 
 def is_safe_to_stop_ecs_task(target: dict, min_healthy: int, pending_stops: int = 0) -> tuple[bool, str]:
     """Verify stopping an ECS task will not breach MIN_HEALTHY_INSTANCES for its ECS Service."""

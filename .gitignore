@@ -2,7 +2,12 @@ __pycache__/
 *.py[cod]
 *.zip
 .terraform/
+.terraform.lock.hcl
 *.tfstate*
+tfplan*
+*.tfplan
+terraform.tfvars
+*.auto.tfvars
 .env
 .pytest_cache/
 .coverage

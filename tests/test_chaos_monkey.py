@@ -15,6 +15,7 @@ def reset_env(monkeypatch):
     monkeypatch.setenv("OPERATOR_TIMEZONE", "America/Cancun")
     monkeypatch.setenv("WINDOW_START", "09:00")
     monkeypatch.setenv("WINDOW_END", "16:00")
+    monkeypatch.delenv("ALLOW_WEEKENDS", raising=False)
     monkeypatch.setenv("LEASHED", "true")
     monkeypatch.setenv("STEALTH_MODE", "false")
     monkeypatch.setenv("MIN_HEALTHY_INSTANCES", "2")
@@ -64,6 +65,22 @@ def test_business_hours_blocked_weekend():
             allowed, msg = lambda_function.is_within_business_hours()
             assert allowed is False
             assert "Weekend" in msg
+
+
+def test_business_hours_weekend_opt_in(monkeypatch):
+    monkeypatch.setenv("ALLOW_WEEKENDS", "true")
+    sat_in_window = datetime(2026, 12, 12, 12, 0, tzinfo=ZoneInfo("America/Cancun"))
+    with patch("lambda_function.datetime") as mock_dt:
+        mock_dt.now.return_value = sat_in_window
+        allowed, msg = lambda_function.is_within_business_hours()
+        assert allowed is True
+        assert "09:00-16:00" in msg
+
+    sat_after_window = datetime(2026, 12, 12, 18, 0, tzinfo=ZoneInfo("America/Cancun"))
+    with patch("lambda_function.datetime") as mock_dt:
+        mock_dt.now.return_value = sat_after_window
+        allowed, _ = lambda_function.is_within_business_hours()
+        assert allowed is False
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +136,40 @@ def test_blast_radius_allows_termination_above_floor_and_standalone():
         missing_safe, reason = lambda_function.is_safe_to_terminate({"id": "i-2", "asg": "ghost-asg"}, min_healthy=2)
         assert missing_safe is True
         assert "ASG not found" in reason
+
+
+def test_blast_radius_cross_checks_live_ec2_running_state():
+    target = {"id": "i-2", "asg": "chaos-sandbox-asg"}
+    # ASG still reports 3 InService/Healthy due to ~15-60s lag after i-1 was terminated.
+    stale_asg = {"AutoScalingGroups": [{"Instances": [
+        {"InstanceId": "i-1", "LifecycleState": "InService", "HealthStatus": "Healthy"},
+        {"InstanceId": "i-2", "LifecycleState": "InService", "HealthStatus": "Healthy"},
+        {"InstanceId": "i-3", "LifecycleState": "InService", "HealthStatus": "Healthy"},
+    ]}]}
+
+    # Live EC2 state shows only 2 running (i-1 is shutting-down) -> must block!
+    ec2_two_running = {"Reservations": [{"Instances": [{"InstanceId": "i-2"}, {"InstanceId": "i-3"}]}]}
+    with (
+        patch.object(lambda_function.autoscaling, "describe_auto_scaling_groups", return_value=stale_asg),
+        patch.object(lambda_function.ec2, "describe_instances", return_value=ec2_two_running) as mock_desc,
+    ):
+        safe, reason = lambda_function.is_safe_to_terminate(target, min_healthy=2)
+        assert safe is False
+        assert "2 healthy running instances" in reason
+        filters = mock_desc.call_args.kwargs["Filters"]
+        assert {"Name": "instance-state-name", "Values": ["running"]} in filters
+
+    # When all 3 are genuinely running (across paginated EC2 responses) -> allowed (3 -> 2).
+    page1 = {"Reservations": [{"Instances": [{"InstanceId": "i-1"}, {"InstanceId": "i-2"}]}], "NextToken": "p2"}
+    page2 = {"Reservations": [{"Instances": [{"InstanceId": "i-3"}]}]}
+    with (
+        patch.object(lambda_function.autoscaling, "describe_auto_scaling_groups", return_value=stale_asg),
+        patch.object(lambda_function.ec2, "describe_instances", side_effect=[page1, page2]) as mock_desc_paged,
+    ):
+        safe_ok, reason_ok = lambda_function.is_safe_to_terminate(target, min_healthy=2)
+        assert safe_ok is True
+        assert "3 -> 2" in reason_ok
+        assert mock_desc_paged.call_count == 2
 
 
 def test_inject_termination_leashed_live_and_all_protected():

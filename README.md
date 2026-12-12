@@ -31,6 +31,11 @@ chmod +x chaos-cli scripts/taggers/*.sh scripts/gamedays/*.sh
 
 # Launch the interactive web dashboard (safe demo mode by default)
 ./chaos-cli dashboard --port 8080 --mode demo
+
+# Spin up, verify, and tear down an isolated AWS live test sandbox
+./chaos-cli sandbox up --region us-east-2 --allow-weekends
+./chaos-cli sandbox verify
+./chaos-cli sandbox down
 ```
 
 ### Provider support and leash behavior

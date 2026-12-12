@@ -2,9 +2,11 @@
 """Unified Multi-Cloud Chaos Monkey CLI Wrapper."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -52,13 +54,24 @@ def handle_drill(args):
         payload_obj["ecs_cluster"] = args.cluster
     payload = json.dumps(payload_obj)
     if args.cloud == "aws":
-        run_cmd([
-            "aws", "lambda", "invoke",
-            "--function-name", args.function_name or "aws-chaos-monkey",
-            "--cli-binary-format", "raw-in-base64-out",
-            "--payload", payload,
-            "/dev/stdout",
-        ])
+        fd, out_path = tempfile.mkstemp(prefix="chaos-lambda-", suffix=".json")
+        os.close(fd)
+        try:
+            run_cmd([
+                "aws", "lambda", "invoke",
+                "--function-name", args.function_name or "aws-chaos-monkey",
+                "--cli-binary-format", "raw-in-base64-out",
+                "--payload", payload,
+                out_path,
+            ])
+            response_body = Path(out_path).read_text(encoding="utf-8")
+            if response_body:
+                print(response_body)
+        finally:
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
     elif args.cloud == "gcp":
         run_cmd([
             "gcloud", "functions", "call", args.function_name or "gcp-chaos-monkey",
@@ -106,12 +119,25 @@ def handle_leash(args):
     variables["LEASHED"] = args.state
     if args.timezone is not None:
         variables["OPERATOR_TIMEZONE"] = args.timezone
-    # Send the merged environment over stdin and suppress stdout: it can contain webhook secrets.
-    update = subprocess.run([
-        "aws", "lambda", "update-function-configuration",
-        "--cli-input-json", "file:///dev/stdin", "--query", "LastUpdateStatus", "--no-cli-pager",
-    ], input=json.dumps({"FunctionName": name, "RevisionId": revision,
-                         "Environment": {"Variables": variables}}), text=True, stdout=subprocess.PIPE)
+    # Write the merged environment to a private 0600 temp file and suppress stdout: it can contain webhook secrets.
+    payload_str = json.dumps({
+        "FunctionName": name,
+        "RevisionId": revision,
+        "Environment": {"Variables": variables},
+    })
+    fd, in_path = tempfile.mkstemp(prefix="chaos-leash-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload_str)
+        update = subprocess.run([
+            "aws", "lambda", "update-function-configuration",
+            "--cli-input-json", f"file://{in_path}", "--query", "LastUpdateStatus", "--no-cli-pager",
+        ], text=True, stdout=subprocess.PIPE)
+    finally:
+        try:
+            os.unlink(in_path)
+        except OSError:
+            pass
     if update.returncode:
         fail("Lambda update was rejected; check the AWS CLI error before retrying.", update.returncode)
     run_cmd(["aws", "lambda", "wait", "function-updated-v2", "--function-name", name])
@@ -125,6 +151,21 @@ def handle_dashboard(args):
         "--port", str(args.port),
         "--mode", args.mode,
     ]
+    run_cmd(cmd)
+
+
+def handle_sandbox(args):
+    cmd = [str(ROOT_DIR / "scripts/chaos-sandbox.sh"), args.action]
+    if args.region:
+        cmd += ["--region", args.region]
+    if args.ec2_only:
+        cmd.append("--ec2-only")
+    if args.allow_weekends:
+        cmd.append("--allow-weekends")
+    if args.no_wait:
+        cmd.append("--no-wait")
+    if args.interactive:
+        cmd.append("--interactive")
     run_cmd(cmd)
 
 
@@ -163,6 +204,15 @@ def build_parser() -> argparse.ArgumentParser:
     dash_p.add_argument("--port", type=int, default=8080)
     dash_p.add_argument("--mode", choices=["demo", "live"], default="demo")
     dash_p.set_defaults(func=handle_dashboard)
+
+    sandbox_p = sub.add_parser("sandbox", help="Spin up, inspect, verify, or tear down the AWS live test sandbox")
+    sandbox_p.add_argument("action", choices=["up", "status", "verify", "down"])
+    sandbox_p.add_argument("--region", help="AWS Region (defaults to AWS_REGION or ~/.aws/config)")
+    sandbox_p.add_argument("--ec2-only", action="store_true", help="Provision EC2 ASG + Lambda without ECS Fargate")
+    sandbox_p.add_argument("--allow-weekends", action="store_true", help="Allow weekend drills and 00:00-23:59 window")
+    sandbox_p.add_argument("--no-wait", action="store_true", help="Skip waiting for SSM and ECS readiness on up")
+    sandbox_p.add_argument("--interactive", action="store_true", help="Prompt before Terraform apply/destroy")
+    sandbox_p.set_defaults(func=handle_sandbox)
 
     return parser
 

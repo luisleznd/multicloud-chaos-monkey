@@ -10,6 +10,7 @@ variable "aws_region" { default = "us-east-1" }
 variable "operator_timezone" { default = "America/Cancun" }
 variable "window_start" { default = "09:00" }
 variable "window_end" { default = "16:00" }
+variable "allow_weekends" { default = "false" }
 variable "leashed" { default = "true" }
 variable "slack_webhook_url" { default = "" }
 variable "teams_webhook_url" { default = "" }
@@ -84,6 +85,7 @@ resource "aws_lambda_function" "chaos_monkey" {
       OPERATOR_TIMEZONE     = var.operator_timezone
       WINDOW_START          = var.window_start
       WINDOW_END            = var.window_end
+      ALLOW_WEEKENDS        = var.allow_weekends
       MIN_HEALTHY_INSTANCES = "2"
       MAX_BLAST_PERCENT     = "25"
       STRESS_LEVEL          = "1"

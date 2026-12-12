@@ -91,16 +91,30 @@ def test_cli_aws_leash_preserves_environment(timezone, capsys):
     args = ["leash", "aws", "true", "--function-name", "custom"]
     if timezone is not None:
         args += ["--timezone", timezone]
-    with patch("subprocess.run", side_effect=[reads, updated]) as mocked, patch.object(cli, "run_cmd") as wait:
+    captured_payload: dict = {}
+
+    def fake_run(cmd, *args, **kwargs):
+        if cmd[:3] == ["aws", "lambda", "get-function-configuration"]:
+            return reads
+        if cmd[:3] == ["aws", "lambda", "update-function-configuration"]:
+            cli_arg = cmd[cmd.index("--cli-input-json") + 1]
+            assert cli_arg.startswith("file://")
+            temp_path = cli_arg.removeprefix("file://")
+            captured_payload["path"] = temp_path
+            captured_payload["body"] = json.loads(open(temp_path, encoding="utf-8").read())
+            return updated
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    with patch("subprocess.run", side_effect=fake_run) as mocked, patch.object(cli, "run_cmd") as wait:
         cli.main(args)
     read, update = mocked.call_args_list
     assert read.args[0][:5] == ["aws", "lambda", "get-function-configuration", "--function-name", "custom"]
     assert update.args[0][:3] == ["aws", "lambda", "update-function-configuration"]
-    assert "file:///dev/stdin" in update.args[0]
     assert saved["SLACK_WEBHOOK_URL"] not in str(update.args[0])
     assert saved["SLACK_WEBHOOK_URL"] not in capsys.readouterr().out
+    assert not os.path.exists(captured_payload["path"])
     expected = dict(saved, LEASHED="true", OPERATOR_TIMEZONE=timezone or saved["OPERATOR_TIMEZONE"])
-    assert json.loads(update.kwargs["input"]) == {
+    assert captured_payload["body"] == {
         "FunctionName": "custom", "RevisionId": "known-revision", "Environment": {"Variables": expected},
     }
     wait.assert_called_once_with(["aws", "lambda", "wait", "function-updated-v2", "--function-name", "custom"])
@@ -145,6 +159,18 @@ def test_cli_leash_dashboard_and_nonzero_exit(capsys):
         with pytest.raises(SystemExit) as exc:
             cli.run_cmd(["false"])
         assert exc.value.code == 7
+
+
+def test_cli_sandbox_subcommand():
+    cli = _load_module_from_path("chaos_cli_mod", "chaos-cli")
+    with patch.object(cli, "run_cmd") as mock_run:
+        cli.main(["sandbox", "up", "--region", "us-east-2", "--allow-weekends", "--ec2-only"])
+        cmd = mock_run.call_args.args[0]
+        assert cmd[0].endswith("scripts/chaos-sandbox.sh")
+        assert cmd[1:] == ["up", "--region", "us-east-2", "--ec2-only", "--allow-weekends"]
+
+        cli.main(["sandbox", "down"])
+        assert mock_run.call_args.args[0][1:] == ["down"]
 
 
 # ---------------------------------------------------------------------------
