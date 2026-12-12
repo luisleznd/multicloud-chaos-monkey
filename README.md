@@ -1,16 +1,14 @@
 # Multi-Cloud Chaos Monkey & GameDay Suite
 
-Are you part of SRE or Infra and it's your job to make people join triage calls? Are you sadistic and enjoy making engineers cry over an incident late on Friday or add them to oncall on their birthday weekend?
+Multi-Cloud Chaos Monkey is a serverless chaos engineering suite for planned GameDays on AWS, GCP, Azure, and OCI. It lets teams rehearse incident detection, triage, and recovery against opted-in resources. The CLI manages drills and the dashboard visualizes targets, guardrails, and results.
 
-This is for you, or not... Test the teams capability and response by fabricating incidents on production infra to jump scsare the team. No better way to improve than with reps.
+demo mode only so far, not yet run against a live account.
 
-I made this tool as a secure way to test my teams on their skill at coordinating and resolving a prod outage as quickly as possible. This lets us practice for when the real thing happens.
-
-Serverless chaos engineering suite for **AWS (EC2, ASG & ECS), GCP, Azure, and OCI** featuring:
+## Features
 - **Reversible Tagging:** Opt EC2/VM instances and ECS tasks in/out safely (`chaos-enabled=true`).
-- **Blast Radius Guardrails:** `MIN_HEALTHY_INSTANCES` (for ASG & ECS Services) and `MAX_BLAST_PERCENT` enforcement.
+- **AWS Blast Radius Guardrails:** `MIN_HEALTHY_INSTANCES` and `MAX_BLAST_PERCENT` enforcement.
 - **AWS ECS Chaos (`ecs_kill`):** Service-aware Fargate/EC2 task termination with least-privilege tag-enforced IAM policies and cluster filtering.
-- **Interactive Web Dashboard:** Zero-dependency control plane with live blast-radius visualization, emergency kill switch, fleet toggles, audit log, and GameDay scorecard.
+- **Interactive Web Dashboard:** Zero-dependency control plane with live blast-radius visualization, dry-run leash for future dashboard drills, fleet toggles, audit log, and GameDay scorecard.
 - **Steppable Stress (Levels 1–4):** Gradual CPU, latency, and packet-loss escalation.
 - **Intermittent Observability (Stealth Mode):** Telemetry agent blackouts & suppressed chat alerts.
 - **Business Hours Enforcement:** Operator timezone gatekeeping.
@@ -35,8 +33,18 @@ chmod +x chaos-cli scripts/taggers/*.sh scripts/gamedays/*.sh
 ./chaos-cli dashboard --port 8080 --mode demo
 ```
 
+### Provider support and leash behavior
+
+AWS supports the full fault catalog. GCP and OCI support only `--fault termination`; omit `--level` and `--cluster`. In the GameDay workflow, leave stress level at its default (1) on non-AWS providers. The workflow leash setting only changes AWS configuration; configure `LEASHED` on your function separately for other providers. Azure is timer-triggered only; the CLI rejects on-demand Azure drills.
+
+`chaos-cli leash aws` updates the selected Lambda's dry-run setting and leaves other settings alone unless you pass `--timezone`. The dashboard leash only applies to drills launched from that dashboard. Neither leash cancels already-running commands or reverses completed changes.
+
 ## Running Tests & Coverage
 ```bash
 pip install pytest pytest-cov boto3
 pytest -v --cov=aws --cov=dashboard --cov-report=term-missing tests/
 ```
+
+## License
+
+[MIT](LICENSE)
