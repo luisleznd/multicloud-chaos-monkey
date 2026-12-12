@@ -1,0 +1,42 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Serverless AWS Chaos Monkey
+
+Parameters:
+  OperatorTimezone: { Type: String, Default: America/Cancun }
+  Leashed: { Type: String, Default: "true" }
+
+Resources:
+  ChaosMonkeyFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: aws-chaos-monkey
+      CodeUri: ../
+      Handler: lambda_function.lambda_handler
+      Runtime: python3.12
+      Timeout: 30
+      Environment:
+        Variables:
+          LEASHED: !Ref Leashed
+          OPERATOR_TIMEZONE: !Ref OperatorTimezone
+          WINDOW_START: "09:00"
+          WINDOW_END: "16:00"
+          MIN_HEALTHY_INSTANCES: "2"
+          MAX_BLAST_PERCENT: "25"
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: [ec2:DescribeInstances, autoscaling:DescribeAutoScalingGroups]
+              Resource: '*'
+            - Effect: Allow
+              Action: [ec2:TerminateInstances, ssm:SendCommand]
+              Resource: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+              Condition:
+                StringEquals: { aws:ResourceTag/chaos-enabled: 'true' }
+            - Effect: Allow
+              Action: [ssm:SendCommand]
+              Resource: !Sub 'arn:aws:ssm:${AWS::Region}::document/AWS-RunShellScript'
+            - Effect: Allow
+              Action: [iam:CreateUser, iam:DeleteUser, iam:TagUser]
+              Resource: !Sub 'arn:aws:iam::${AWS::AccountId}:user/chaos-canary-audit-user'

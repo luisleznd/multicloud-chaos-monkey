@@ -1,0 +1,29 @@
+{
+  "Comment": "2-Hour GameDay Progressive Chaos Ramp-Up (Level 1 -> Level 4)",
+  "StartAt": "Level1_Warmup",
+  "States": {
+    "Level1_Warmup": {
+      "Type": "Task", "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": { "FunctionName": "aws-chaos-monkey", "Payload": { "stress_level": 1, "fault": "latency" } },
+      "Next": "Wait30Min_1"
+    },
+    "Wait30Min_1": { "Type": "Wait", "Seconds": 1800, "Next": "Level2_Moderate" },
+    "Level2_Moderate": {
+      "Type": "Task", "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": { "FunctionName": "aws-chaos-monkey", "Payload": { "stress_level": 2, "fault": "stress" } },
+      "Next": "Wait30Min_2"
+    },
+    "Wait30Min_2": { "Type": "Wait", "Seconds": 1800, "Next": "Level3_StealthBlindspot" },
+    "Level3_StealthBlindspot": {
+      "Type": "Task", "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": { "FunctionName": "aws-chaos-monkey", "Payload": { "stress_level": 3, "fault": "observability" } },
+      "Next": "Wait30Min_3"
+    },
+    "Wait30Min_3": { "Type": "Wait", "Seconds": 1800, "Next": "Level4_PeakTermination" },
+    "Level4_PeakTermination": {
+      "Type": "Task", "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": { "FunctionName": "aws-chaos-monkey", "Payload": { "stress_level": 4, "fault": "termination" } },
+      "End": true
+    }
+  }
+}

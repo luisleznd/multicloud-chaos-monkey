@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Unified Multi-Cloud Chaos Monkey CLI Wrapper."""
+import argparse
+import json
+import subprocess
+import sys
+
+def run_cmd(cmd: list[str]):
+    print(f"-> Executing: {' '.join(cmd)}")
+    res = subprocess.run(cmd, text=True)
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+
+def handle_tag(args):
+    script_map = {
+        "aws": "./scripts/taggers/aws-chaos-tagger.sh",
+        "gcp": "./scripts/taggers/gcp-chaos-tagger.sh",
+        "azure": "./scripts/taggers/azure-chaos-tagger.sh",
+        "oci": "./scripts/taggers/oci-chaos-tagger.sh",
+    }
+    run_cmd([script_map[args.cloud], args.action, *args.targets])
+
+def handle_drill(args):
+    payload = json.dumps({"fault": args.fault, "stress_level": args.level})
+    if args.cloud == "aws":
+        run_cmd([
+            "aws", "lambda", "invoke",
+            "--function-name", args.function_name or "aws-chaos-monkey",
+            "--cli-binary-format", "raw-in-base64-out",
+            "--payload", payload,
+            "/dev/stdout",
+        ])
+    elif args.cloud == "gcp":
+        run_cmd([
+            "gcloud", "functions", "call", args.function_name or "gcp-chaos-monkey",
+            "--data", payload,
+        ])
+    elif args.cloud == "azure":
+        run_cmd([
+            "az", "functionapp", "function", "invoke",
+            "--name", args.function_name or "azure-chaos-monkey",
+            "--resource-group", args.resource_group or "chaos-rg",
+            "--function-name", "azure_chaos_monkey",
+        ])
+    elif args.cloud == "oci":
+        run_cmd([
+            "oci", "fn", "function", "invoke",
+            "--function-id", args.function_name,
+            "--body", payload,
+            "--file", "-",
+        ])
+
+def handle_leash(args):
+    if args.cloud != "aws":
+        print(f"Update LEASHED={args.state} in your {args.cloud.upper()} function environment settings.")
+        return
+    run_cmd([
+        "aws", "lambda", "update-function-configuration",
+        "--function-name", args.function_name or "aws-chaos-monkey",
+        "--environment", f"Variables={{LEASHED={args.state},OPERATOR_TIMEZONE={args.timezone},WINDOW_START=09:00,WINDOW_END=16:00}}",
+    ])
+
+def main():
+    parser = argparse.ArgumentParser(prog="chaos-cli", description="Multi-Cloud Chaos Monkey Control CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    tag_p = sub.add_parser("tag", help="Enroll, remove, or list chaos-enabled targets")
+    tag_p.add_argument("cloud", choices=["aws", "gcp", "azure", "oci"])
+    tag_p.add_argument("action", choices=["enable", "disable", "list"])
+    tag_p.add_argument("targets", nargs="*")
+    tag_p.set_defaults(func=handle_tag)
+
+    drill_p = sub.add_parser("drill", help="Trigger an on-demand chaos fault")
+    drill_p.add_argument("cloud", choices=["aws", "gcp", "azure", "oci"])
+    drill_p.add_argument("--fault", required=True, choices=["termination", "latency", "stress", "observability", "security"])
+    drill_p.add_argument("--level", type=int, default=1, choices=[1, 2, 3, 4])
+    drill_p.add_argument("--function-name")
+    drill_p.add_argument("--resource-group")
+    drill_p.set_defaults(func=handle_drill)
+
+    leash_p = sub.add_parser("leash", help="Toggle dry-run safety leash (true = dry-run, false = live)")
+    leash_p.add_argument("cloud", choices=["aws", "gcp", "azure", "oci"])
+    leash_p.add_argument("state", choices=["true", "false"])
+    leash_p.add_argument("--timezone", default="America/Cancun")
+    leash_p.add_argument("--function-name", default="aws-chaos-monkey")
+    leash_p.set_defaults(func=handle_leash)
+
+    args = parser.parse_args()
+    args.func(args)
+
+if __name__ == "__main__":
+    main()

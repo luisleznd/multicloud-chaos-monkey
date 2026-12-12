@@ -1,0 +1,73 @@
+name: Trigger Multi-Cloud Chaos GameDay Drill
+on:
+  workflow_dispatch:
+    inputs:
+      cloud:
+        description: "Target Cloud Provider"
+        required: true
+        type: choice
+        options: [aws, gcp, azure, oci]
+        default: aws
+      fault:
+        description: "Fault Injection Type"
+        required: true
+        type: choice
+        options: [latency, stress, observability, termination, security]
+        default: latency
+      stress_level:
+        description: "Stress Intensity Level (1-4)"
+        required: true
+        type: choice
+        options: ["1", "2", "3", "4"]
+        default: "1"
+      leashed:
+        description: "Keep Safety Leash Enabled (true = dry-run)"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  execute-drill:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Authenticate AWS (OIDC)
+        if: inputs.cloud == 'aws'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_CHAOS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+      - name: Authenticate GCP (OIDC)
+        if: inputs.cloud == 'gcp'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+      - name: Authenticate Azure (OIDC)
+        if: inputs.cloud == 'azure'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Authenticate OCI (OIDC)
+        if: inputs.cloud == 'oci'
+        uses: oracle-actions/configure-oci-cli@v1
+        with:
+          tenancy: ${{ secrets.OCI_TENANCY_OCID }}
+          region: ${{ vars.OCI_REGION || 'us-ashburn-1' }}
+          provider: ${{ secrets.OCI_OIDC_PROVIDER_OCID }}
+      - name: Set AWS Leash
+        if: inputs.cloud == 'aws'
+        run: python3 chaos-cli leash aws ${{ inputs.leashed }} --timezone "America/Cancun"
+      - name: Execute Drill
+        run: |
+          python3 chaos-cli drill ${{ inputs.cloud }} \
+            --fault ${{ inputs.fault }} \
+            --level ${{ inputs.stress_level }} \
+            --function-name "${{ vars[format('{0}_FUNCTION_NAME', inputs.cloud)] }}" \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP || 'chaos-rg' }}"
