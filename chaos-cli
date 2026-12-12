@@ -2,8 +2,12 @@
 """Unified Multi-Cloud Chaos Monkey CLI Wrapper."""
 import argparse
 import json
+from pathlib import Path
 import subprocess
 import sys
+
+ROOT_DIR = Path(__file__).resolve().parent
+
 
 def run_cmd(cmd: list[str]):
     print(f"-> Executing: {' '.join(cmd)}")
@@ -11,17 +15,25 @@ def run_cmd(cmd: list[str]):
     if res.returncode != 0:
         sys.exit(res.returncode)
 
+
 def handle_tag(args):
     script_map = {
-        "aws": "./scripts/taggers/aws-chaos-tagger.sh",
-        "gcp": "./scripts/taggers/gcp-chaos-tagger.sh",
-        "azure": "./scripts/taggers/azure-chaos-tagger.sh",
-        "oci": "./scripts/taggers/oci-chaos-tagger.sh",
+        "aws": str(ROOT_DIR / "scripts/taggers/aws-chaos-tagger.sh"),
+        "gcp": str(ROOT_DIR / "scripts/taggers/gcp-chaos-tagger.sh"),
+        "azure": str(ROOT_DIR / "scripts/taggers/azure-chaos-tagger.sh"),
+        "oci": str(ROOT_DIR / "scripts/taggers/oci-chaos-tagger.sh"),
     }
+    if args.action.startswith("ecs-") and args.cloud != "aws":
+        print(f"Error: action '{args.action}' is only supported for cloud 'aws'.", file=sys.stderr)
+        sys.exit(2)
     run_cmd([script_map[args.cloud], args.action, *args.targets])
 
+
 def handle_drill(args):
-    payload = json.dumps({"fault": args.fault, "stress_level": args.level})
+    payload_obj = {"fault": args.fault, "stress_level": args.level}
+    if getattr(args, "cluster", None):
+        payload_obj["ecs_cluster"] = args.cluster
+    payload = json.dumps(payload_obj)
     if args.cloud == "aws":
         run_cmd([
             "aws", "lambda", "invoke",
@@ -50,6 +62,7 @@ def handle_drill(args):
             "--file", "-",
         ])
 
+
 def handle_leash(args):
     if args.cloud != "aws":
         print(f"Update LEASHED={args.state} in your {args.cloud.upper()} function environment settings.")
@@ -60,20 +73,37 @@ def handle_leash(args):
         "--environment", f"Variables={{LEASHED={args.state},OPERATOR_TIMEZONE={args.timezone},WINDOW_START=09:00,WINDOW_END=16:00}}",
     ])
 
-def main():
+
+def handle_dashboard(args):
+    cmd = [
+        sys.executable,
+        str(ROOT_DIR / "dashboard/server.py"),
+        "--host", args.host,
+        "--port", str(args.port),
+        "--mode", args.mode,
+    ]
+    run_cmd(cmd)
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="chaos-cli", description="Multi-Cloud Chaos Monkey Control CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    tag_p = sub.add_parser("tag", help="Enroll, remove, or list chaos-enabled targets")
+    tag_p = sub.add_parser("tag", help="Enroll, remove, or list chaos-enabled EC2/ECS/VM targets")
     tag_p.add_argument("cloud", choices=["aws", "gcp", "azure", "oci"])
-    tag_p.add_argument("action", choices=["enable", "disable", "list"])
+    tag_p.add_argument("action", choices=["enable", "disable", "list", "ecs-enable", "ecs-disable", "ecs-list"])
     tag_p.add_argument("targets", nargs="*")
     tag_p.set_defaults(func=handle_tag)
 
     drill_p = sub.add_parser("drill", help="Trigger an on-demand chaos fault")
     drill_p.add_argument("cloud", choices=["aws", "gcp", "azure", "oci"])
-    drill_p.add_argument("--fault", required=True, choices=["termination", "latency", "stress", "observability", "security"])
+    drill_p.add_argument(
+        "--fault",
+        required=True,
+        choices=["termination", "ecs_kill", "latency", "stress", "observability", "security"],
+    )
     drill_p.add_argument("--level", type=int, default=1, choices=[1, 2, 3, 4])
+    drill_p.add_argument("--cluster", help="Optional AWS ECS cluster name/ARN filter for ecs_kill")
     drill_p.add_argument("--function-name")
     drill_p.add_argument("--resource-group")
     drill_p.set_defaults(func=handle_drill)
@@ -85,8 +115,20 @@ def main():
     leash_p.add_argument("--function-name", default="aws-chaos-monkey")
     leash_p.set_defaults(func=handle_leash)
 
-    args = parser.parse_args()
+    dash_p = sub.add_parser("dashboard", help="Launch the interactive Multi-Cloud Chaos Monkey web dashboard")
+    dash_p.add_argument("--host", default="127.0.0.1")
+    dash_p.add_argument("--port", type=int, default=8080)
+    dash_p.add_argument("--mode", choices=["demo", "live"], default="demo")
+    dash_p.set_defaults(func=handle_dashboard)
+
+    return parser
+
+
+def main(argv: list[str] | None = None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
     args.func(args)
+
 
 if __name__ == "__main__":
     main()

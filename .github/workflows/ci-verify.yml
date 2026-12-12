@@ -12,4 +12,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install pytest boto3 && pytest -v tests/ && python3 chaos-cli --help
+      - name: Run Tests, Coverage & Script Checks
+        run: |
+          pip install pytest pytest-cov boto3
+          pytest -v --cov=aws --cov=dashboard --cov-report=term-missing --cov-fail-under=85 tests/
+          python3 chaos-cli --help
+          for f in scripts/taggers/*.sh scripts/gamedays/*.sh; do bash -n "$f"; done

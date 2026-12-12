@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Multi-Cloud Chaos Monkey — Control Plane</title>
+  <meta name="description" content="Interactive multi-cloud chaos engineering control plane for AWS EC2/ASG/ECS, GCP, Azure, and OCI with blast-radius guardrails and GameDay scorecards.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-row">
+          <h1>Multi-Cloud Chaos Monkey</h1>
+          <span id="mode-badge" class="badge badge-steel">DEMO MODE</span>
+          <span id="leash-badge" class="badge badge-amber">LEASHED (DRY-RUN)</span>
+        </div>
+        <p class="brand-subtitle">Serverless fault-injection control plane for AWS EC2/ASG/ECS, GCP, Azure, and OCI</p>
+      </div>
+      <div class="topbar-controls">
+        <div class="clock-readout" aria-live="polite">
+          <span id="clock-time">--</span>
+          <span id="clock-window" class="window-status">Checking operator window...</span>
+        </div>
+        <button id="kill-switch-btn" type="button" class="btn btn-kill-switch safe">
+          Emergency Kill Switch: Leashed
+        </button>
+      </div>
+    </header>
+
+    <section class="metrics-strip" aria-label="Fleet telemetry summary">
+      <div class="metric-card">
+        <span class="metric-label">Enrolled Targets</span>
+        <span id="metric-enabled" class="metric-value">0</span>
+        <span id="metric-total-sub" class="metric-foot">of 0 discovered resources</span>
+      </div>
+      <div class="metric-card">
+        <span class="metric-label">ECS Tasks Active</span>
+        <span id="metric-ecs" class="metric-value">0</span>
+        <span id="metric-ecs-sub" class="metric-foot">Fargate &amp; EC2 tasks</span>
+      </div>
+      <div class="metric-card">
+        <span class="metric-label">Guardrail Protected</span>
+        <span id="metric-protected" class="metric-value">0</span>
+        <span id="metric-guard-sub" class="metric-foot">Min healthy: 2 · Max blast: 25%</span>
+      </div>
+      <div class="metric-card">
+        <span class="metric-label">Drills Executed</span>
+        <span id="metric-drills" class="metric-value">0</span>
+        <span class="metric-foot">Recorded in session audit log</span>
+      </div>
+    </section>
+
+    <main class="workspace-grid">
+      <section class="panel" aria-labelledby="launcher-heading">
+        <div class="panel-header">
+          <h2 id="launcher-heading">Drill Console &amp; Guardrails</h2>
+          <span id="stealth-badge" class="badge badge-muted">ALERTS ON</span>
+        </div>
+
+        <div class="field-group">
+          <span class="field-label">Cloud Provider</span>
+          <div id="cloud-selector" class="segmented" role="tablist" aria-label="Target cloud">
+            <button type="button" data-cloud="aws" class="active">AWS</button>
+            <button type="button" data-cloud="gcp">GCP</button>
+            <button type="button" data-cloud="azure">Azure</button>
+            <button type="button" data-cloud="oci">OCI</button>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="fault-select">Fault Scenario</label>
+          <select id="fault-select">
+            <option value="ecs_kill">ECS Task Kill (Service-Guarded)</option>
+            <option value="termination">Instance / VM Termination</option>
+            <option value="latency">Network Latency &amp; Packet Loss (netem)</option>
+            <option value="stress">CPU Stress Saturation</option>
+            <option value="observability">Intermittent Observability Blackout</option>
+            <option value="security">IAM Canary Security Audit Trail</option>
+          </select>
+        </div>
+
+        <div id="ecs-cluster-group" class="field-group">
+          <label class="field-label" for="cluster-select">ECS Cluster Filter</label>
+          <select id="cluster-select">
+            <option value="">All ECS Clusters</option>
+          </select>
+        </div>
+
+        <div class="field-group">
+          <span class="field-label">Stress Intensity Level</span>
+          <div id="level-selector" class="segmented" role="radiogroup" aria-label="Stress level">
+            <button type="button" data-level="1" class="active">L1</button>
+            <button type="button" data-level="2">L2</button>
+            <button type="button" data-level="3">L3</button>
+            <button type="button" data-level="4">L4</button>
+          </div>
+          <div class="stress-preview" aria-label="Stress level telemetry parameters">
+            <div class="stress-stat"><span>CPU Load</span><span id="preview-cpu">25%</span></div>
+            <div class="stress-stat"><span>Latency</span><span id="preview-delay">100ms</span></div>
+            <div class="stress-stat"><span>Packet Loss</span><span id="preview-loss">0%</span></div>
+            <div class="stress-stat"><span>Duration</span><span id="preview-duration">60s</span></div>
+          </div>
+        </div>
+
+        <div class="guardrails-box">
+          <div class="toggle-row">
+            <div class="toggle-copy">
+              <strong>Safety Leash (Dry-Run)</strong>
+              <span>Evaluates targets without terminating resources</span>
+            </div>
+            <label class="switch">
+              <input id="toggle-leashed" type="checkbox" checked>
+              <span class="slider amber"></span>
+            </label>
+          </div>
+
+          <div class="toggle-row">
+            <div class="toggle-copy">
+              <strong>Stealth Mode</strong>
+              <span>Suppresses Slack/Teams chat notifications</span>
+            </div>
+            <label class="switch">
+              <input id="toggle-stealth" type="checkbox">
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="toggle-row">
+            <div class="toggle-copy">
+              <strong>Business Hours Gate</strong>
+              <span>Block drills outside Mon–Fri operator window</span>
+            </div>
+            <label class="switch">
+              <input id="toggle-bh" type="checkbox">
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="numeric-row">
+            <div class="field-group">
+              <label class="field-label" for="input-min-healthy">Min Healthy</label>
+              <input id="input-min-healthy" type="number" min="0" max="100" value="2">
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="input-max-blast">Max Blast %</label>
+              <input id="input-max-blast" type="number" min="1" max="100" value="25">
+            </div>
+          </div>
+        </div>
+
+        <button id="run-drill-btn" type="button" class="btn btn-primary-dry">
+          Run Dry-Run Drill
+        </button>
+
+        <div id="drill-feedback" class="drill-feedback" role="status">
+          Ready. Configure fault parameters and execute a guarded drill.
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="fleet-heading">
+        <div class="panel-header">
+          <h2 id="fleet-heading">Multi-Cloud Target Fleet</h2>
+          <button id="reset-fleet-btn" type="button" class="btn btn-subtle">Restore Healthy Fleet</button>
+        </div>
+
+        <div class="filter-bar">
+          <div id="fleet-filters" class="filter-tabs" role="tablist" aria-label="Filter fleet resources">
+            <button type="button" class="filter-tab active" data-filter="all">All Resources</button>
+            <button type="button" class="filter-tab" data-filter="ecs_task">AWS ECS Tasks</button>
+            <button type="button" class="filter-tab" data-filter="ec2">AWS EC2 / ASG</button>
+            <button type="button" class="filter-tab" data-filter="other">GCP / Azure / OCI</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Resource</th>
+                <th>Platform</th>
+                <th>Group / Service</th>
+                <th>Guardrail State</th>
+                <th>chaos-enabled</th>
+              </tr>
+            </thead>
+            <tbody id="fleet-table-body">
+              <tr><td colspan="5" class="mono">Loading fleet inventory...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <section class="bottom-grid">
+      <article class="panel" aria-labelledby="audit-heading">
+        <div class="panel-header">
+          <h2 id="audit-heading">Execution Audit Log</h2>
+          <span class="mono" style="color: var(--text-muted)">Latest 50 runs</span>
+        </div>
+        <div id="audit-list" class="audit-list">
+          <div class="empty-state">No chaos drills triggered yet. Run a drill from the console above to inspect blast-radius enforcement.</div>
+        </div>
+      </article>
+
+      <article class="panel" aria-labelledby="scorecard-heading">
+        <div class="panel-header">
+          <h2 id="scorecard-heading">GameDay Resilience Scorecard</h2>
+          <span id="score-readiness" class="badge badge-emerald">PRODUCTION READY</span>
+        </div>
+        <div class="scorecard-rows">
+          <div class="score-row">
+            <div class="score-row-top">
+              <label for="score-mttd">1. Detection (MTTD &lt; 3m)</label>
+              <span id="val-mttd" class="mono">23 / 25</span>
+            </div>
+            <input id="score-mttd" type="range" min="0" max="25" value="23">
+          </div>
+          <div class="score-row">
+            <div class="score-row-top">
+              <label for="score-triage">2. Triage &amp; Diagnosis (&lt; 10m)</label>
+              <span id="val-triage" class="mono">22 / 25</span>
+            </div>
+            <input id="score-triage" type="range" min="0" max="25" value="22">
+          </div>
+          <div class="score-row">
+            <div class="score-row-top">
+              <label for="score-healing">3. Automated Self-Healing (ASG/ECS/MIG)</label>
+              <span id="val-healing" class="mono">24 / 25</span>
+            </div>
+            <input id="score-healing" type="range" min="0" max="25" value="24">
+          </div>
+          <div class="score-row">
+            <div class="score-row-top">
+              <label for="score-slo">4. Customer Impact / SLO Burn (&lt; 1%)</label>
+              <span id="val-slo" class="mono">21 / 25</span>
+            </div>
+            <input id="score-slo" type="range" min="0" max="25" value="21">
+          </div>
+          <div class="score-total-bar">
+            <div>
+              <strong>Total Resilience Score</strong>
+              <div class="resource-sub">Benchmark: 85+ indicates production readiness</div>
+            </div>
+            <span id="score-total" class="score-total-number">90 / 100</span>
+          </div>
+        </div>
+      </article>
+    </section>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

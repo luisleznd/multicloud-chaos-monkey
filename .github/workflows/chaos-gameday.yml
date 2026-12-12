@@ -12,8 +12,13 @@ on:
         description: "Fault Injection Type"
         required: true
         type: choice
-        options: [latency, stress, observability, termination, security]
+        options: [latency, stress, observability, termination, ecs_kill, security]
         default: latency
+      ecs_cluster:
+        description: "Optional AWS ECS cluster name or ARN (for ecs_kill)"
+        required: false
+        type: string
+        default: ""
       stress_level:
         description: "Stress Intensity Level (1-4)"
         required: true
@@ -66,8 +71,13 @@ jobs:
         run: python3 chaos-cli leash aws ${{ inputs.leashed }} --timezone "America/Cancun"
       - name: Execute Drill
         run: |
+          CLUSTER_ARGS=()
+          if [ -n "${{ inputs.ecs_cluster }}" ]; then
+            CLUSTER_ARGS=(--cluster "${{ inputs.ecs_cluster }}")
+          fi
           python3 chaos-cli drill ${{ inputs.cloud }} \
             --fault ${{ inputs.fault }} \
             --level ${{ inputs.stress_level }} \
+            "${CLUSTER_ARGS[@]}" \
             --function-name "${{ vars[format('{0}_FUNCTION_NAME', inputs.cloud)] }}" \
             --resource-group "${{ vars.AZURE_RESOURCE_GROUP || 'chaos-rg' }}"

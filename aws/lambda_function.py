@@ -13,6 +13,9 @@ ec2 = boto3.client("ec2", region_name=_region)
 autoscaling = boto3.client("autoscaling", region_name=_region)
 ssm = boto3.client("ssm", region_name=_region)
 iam = boto3.client("iam", region_name=_region)
+ecs = boto3.client("ecs", region_name=_region)
+
+SUPPORTED_FAULTS = ("termination", "ecs_kill", "latency", "stress", "observability", "security")
 
 STRESS_PROFILES = {
     1: {"cpu_pct": 25, "delay_ms": 100, "loss_pct": 0, "duration": 60, "label": "Level 1 (Low)"},
@@ -68,15 +71,66 @@ def _post_json(url: str, data: dict):
         resp.read()
 
 def get_chaos_targets() -> list[dict]:
-    resp = ec2.describe_instances(Filters=[
-        {"Name": "tag:chaos-enabled", "Values": ["true"]},
-        {"Name": "instance-state-name", "Values": ["running"]},
-    ])
-    return [
-        {"id": inst["InstanceId"], "asg": {t["Key"]: t["Value"] for t in inst.get("Tags", [])}.get("aws:autoscaling:groupName")}
-        for res in resp.get("Reservations", [])
-        for inst in res.get("Instances", [])
-    ]
+    targets: list[dict] = []
+    kwargs = {
+        "Filters": [
+            {"Name": "tag:chaos-enabled", "Values": ["true"]},
+            {"Name": "instance-state-name", "Values": ["running"]},
+        ]
+    }
+    while True:
+        resp = ec2.describe_instances(**kwargs)
+        for res in resp.get("Reservations", []):
+            for inst in res.get("Instances", []):
+                tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
+                targets.append({
+                    "id": inst["InstanceId"],
+                    "asg": tags.get("aws:autoscaling:groupName"),
+                })
+        next_token = resp.get("NextToken")
+        if not next_token:
+            break
+        kwargs["NextToken"] = next_token
+    return targets
+
+def get_ecs_targets(cluster_filter: str | None = None) -> list[dict]:
+    """Discover running ECS tasks tagged with chaos-enabled=true."""
+    if cluster_filter:
+        clusters = [c.strip() for c in cluster_filter.split(",") if c.strip()]
+    else:
+        clusters = ecs.list_clusters().get("clusterArns", [])
+
+    targets: list[dict] = []
+    for cluster in clusters:
+        task_arns: list[str] = []
+        list_kwargs = {"cluster": cluster, "desiredStatus": "RUNNING"}
+        while True:
+            resp = ecs.list_tasks(**list_kwargs)
+            task_arns.extend(resp.get("taskArns", []))
+            next_token = resp.get("nextToken")
+            if not next_token:
+                break
+            list_kwargs["nextToken"] = next_token
+
+        for idx in range(0, len(task_arns), 100):
+            chunk = task_arns[idx:idx + 100]
+            described = ecs.describe_tasks(cluster=cluster, tasks=chunk, include=["TAGS"])
+            for task in described.get("tasks", []):
+                tags = {t["key"]: t["value"] for t in task.get("tags", [])}
+                if tags.get("chaos-enabled", "").lower() != "true":
+                    continue
+                group = task.get("group", "")
+                service = group.split("service:", 1)[1] if group.startswith("service:") else None
+                task_arn = task["taskArn"]
+                targets.append({
+                    "task_arn": task_arn,
+                    "task_id": task_arn.rsplit("/", 1)[-1],
+                    "cluster": cluster,
+                    "cluster_name": cluster.rsplit("/", 1)[-1],
+                    "service": service,
+                    "launch_type": task.get("launchType", "UNKNOWN"),
+                })
+    return targets
 
 def is_safe_to_terminate(target: dict, min_healthy: int) -> tuple[bool, str]:
     asg_name = target.get("asg")
@@ -90,15 +144,66 @@ def is_safe_to_terminate(target: dict, min_healthy: int) -> tuple[bool, str]:
         return False, f"Blast radius guard: ASG `{asg_name}` has {healthy} healthy instances (min={min_healthy})"
     return True, f"ASG `{asg_name}` healthy count {healthy} -> {healthy - 1}"
 
+def is_safe_to_stop_ecs_task(target: dict, min_healthy: int, pending_stops: int = 0) -> tuple[bool, str]:
+    """Verify stopping an ECS task will not breach MIN_HEALTHY_INSTANCES for its ECS Service."""
+    service_name = target.get("service")
+    if not service_name:
+        return True, "Standalone tagged ECS task"
+    services = ecs.describe_services(cluster=target["cluster"], services=[service_name]).get("services", [])
+    if not services:
+        return True, "ECS service not found"
+    svc = services[0]
+    running = int(svc.get("runningCount", 0)) - pending_stops
+    desired = int(svc.get("desiredCount", 0))
+    if running - 1 < min_healthy:
+        return False, f"Blast radius guard: ECS service `{service_name}` has {running} running tasks (min={min_healthy})"
+    return True, f"ECS service `{service_name}` running count {running} -> {running - 1} (desired={desired})"
+
 def inject_termination(targets: list[dict], leashed: bool, min_healthy: int) -> str:
-    random.shuffle(targets)
-    for target in targets:
+    candidates = list(targets)
+    random.shuffle(candidates)
+    for target in candidates:
         safe, reason = is_safe_to_terminate(target, min_healthy)
         if safe:
             if not leashed:
                 ec2.terminate_instances(InstanceIds=[target["id"]])
             return f"Terminated `{target['id']}` ({reason}, leashed={leashed})"
     return f"Skipped termination: all targets protected by MIN_HEALTHY_INSTANCES={min_healthy}"
+
+def inject_ecs_task_kill(targets: list[dict], leashed: bool, min_healthy: int, max_blast: int = 25) -> str:
+    """Stop up to MAX_BLAST_PERCENT of chaos-enabled ECS tasks while respecting service health floors."""
+    if not targets:
+        return "Skipped ECS task kill: no eligible tasks"
+    cap = max(1, math.floor(len(targets) * (max_blast / 100.0)))
+    candidates = list(targets)
+    random.shuffle(candidates)
+
+    stopped: list[str] = []
+    reasons: list[str] = []
+    pending_by_service: dict[tuple[str, str], int] = {}
+
+    for target in candidates:
+        if len(stopped) >= cap:
+            break
+        svc_key = (target["cluster"], target["service"]) if target.get("service") else None
+        pending = pending_by_service.get(svc_key, 0) if svc_key else 0
+        safe, reason = is_safe_to_stop_ecs_task(target, min_healthy, pending_stops=pending)
+        if not safe:
+            continue
+        if not leashed:
+            ecs.stop_task(
+                cluster=target["cluster"],
+                task=target["task_arn"],
+                reason="Multi-Cloud Chaos Monkey GameDay drill",
+            )
+        stopped.append(f"{target['cluster_name']}/{target['task_id']}")
+        reasons.append(reason)
+        if svc_key:
+            pending_by_service[svc_key] = pending + 1
+
+    if not stopped:
+        return f"Skipped ECS task kill: all targets protected by MIN_HEALTHY_INSTANCES={min_healthy}"
+    return f"Stopped ECS task(s) `{', '.join(stopped)}` ({'; '.join(reasons)}, leashed={leashed})"
 
 def inject_latency(instance_ids: list[str], profile: dict, leashed: bool) -> str:
     loss_clause = f"loss {profile['loss_pct']}%" if profile["loss_pct"] > 0 else ""
@@ -145,6 +250,7 @@ def inject_security_notification(leashed: bool) -> str:
     return f"Triggered IAM canary audit trail (`{canary}`, leashed={leashed})"
 
 def lambda_handler(event, context):
+    event = event or {}
     allowed, time_msg = is_within_business_hours()
     if not allowed:
         return {"status": "skipped", "reason": f"Outside business hours: {time_msg}"}
@@ -155,27 +261,34 @@ def lambda_handler(event, context):
     max_blast = int(os.environ.get("MAX_BLAST_PERCENT", "25"))
     level = max(1, min(4, int(event.get("stress_level", os.environ.get("STRESS_LEVEL", "1")))))
     profile = STRESS_PROFILES[level]
-    fault = event.get("fault") or random.choice(["termination", "latency", "stress", "observability", "security"])
+    fault = event.get("fault") or random.choice(SUPPORTED_FAULTS)
 
-    targets = get_chaos_targets()
-    if fault != "security" and not targets:
-        return {"status": "skipped", "reason": "No running instances tagged chaos-enabled=true"}
+    if fault not in SUPPORTED_FAULTS:
+        return {"status": "error", "reason": f"Unknown fault: {fault}"}
 
-    cap = max(1, math.floor(len(targets) * (max_blast / 100.0)))
-    selected_ids = [t["id"] for t in (random.sample(targets, min(cap, len(targets))) if targets else [])]
-
-    if fault == "termination":
-        summary = inject_termination(targets, leashed, min_healthy)
-    elif fault == "latency":
-        summary = inject_latency(selected_ids, profile, leashed)
-    elif fault == "stress":
-        summary = inject_stress(selected_ids, profile, leashed)
-    elif fault == "observability":
-        summary = inject_intermittent_observability(selected_ids, profile, leashed)
+    if fault == "ecs_kill":
+        cluster_filter = event.get("ecs_cluster") or os.environ.get("ECS_CLUSTER")
+        ecs_targets = get_ecs_targets(cluster_filter=cluster_filter)
+        if not ecs_targets:
+            return {"status": "skipped", "reason": "No running ECS tasks tagged chaos-enabled=true"}
+        summary = inject_ecs_task_kill(ecs_targets, leashed, min_healthy, max_blast)
     elif fault == "security":
         summary = inject_security_notification(leashed)
     else:
-        return {"status": "error", "reason": f"Unknown fault: {fault}"}
+        targets = get_chaos_targets()
+        if not targets:
+            return {"status": "skipped", "reason": "No running instances tagged chaos-enabled=true"}
+        cap = max(1, math.floor(len(targets) * (max_blast / 100.0)))
+        selected_ids = [t["id"] for t in random.sample(targets, min(cap, len(targets)))]
+
+        if fault == "termination":
+            summary = inject_termination(targets, leashed, min_healthy)
+        elif fault == "latency":
+            summary = inject_latency(selected_ids, profile, leashed)
+        elif fault == "stress":
+            summary = inject_stress(selected_ids, profile, leashed)
+        elif fault == "observability":
+            summary = inject_intermittent_observability(selected_ids, profile, leashed)
 
     send_notifications(f"AWS Chaos Monkey ({fault.upper()} - {profile['label']})", f"• {summary}\n• Time: {time_msg}", stealth)
     return {"status": "executed", "fault": fault, "stress_level": level, "summary": summary}
