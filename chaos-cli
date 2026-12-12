@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 ROOT_DIR = Path(__file__).resolve().parent
 
@@ -14,6 +15,11 @@ def run_cmd(cmd: list[str]):
     res = subprocess.run(cmd, text=True)
     if res.returncode != 0:
         sys.exit(res.returncode)
+
+
+def fail(message: str, code: int = 2):
+    print(f"Error: {message}", file=sys.stderr)
+    sys.exit(code)
 
 
 def handle_tag(args):
@@ -30,8 +36,19 @@ def handle_tag(args):
 
 
 def handle_drill(args):
-    payload_obj = {"fault": args.fault, "stress_level": args.level}
-    if getattr(args, "cluster", None):
+    if args.cloud == "azure":
+        fail("Azure is timer-triggered; on-demand drills are not supported.")
+    if args.cluster is not None and (args.cloud != "aws" or args.fault != "ecs_kill"):
+        fail("--cluster is only supported for AWS ecs_kill drills.")
+    if args.cloud != "aws":
+        if args.fault != "termination":
+            fail(f"{args.cloud.upper()} supports only the termination fault.")
+        if args.level is not None:
+            fail(f"--level is not supported for {args.cloud.upper()} termination drills; omit it.")
+    payload_obj = {"fault": args.fault}
+    if args.cloud == "aws":
+        payload_obj["stress_level"] = args.level if args.level is not None else 1
+    if args.cluster:
         payload_obj["ecs_cluster"] = args.cluster
     payload = json.dumps(payload_obj)
     if args.cloud == "aws":
@@ -47,14 +64,9 @@ def handle_drill(args):
             "gcloud", "functions", "call", args.function_name or "gcp-chaos-monkey",
             "--data", payload,
         ])
-    elif args.cloud == "azure":
-        run_cmd([
-            "az", "functionapp", "function", "invoke",
-            "--name", args.function_name or "azure-chaos-monkey",
-            "--resource-group", args.resource_group or "chaos-rg",
-            "--function-name", "azure_chaos_monkey",
-        ])
     elif args.cloud == "oci":
+        if not args.function_name:
+            fail("OCI requires --function-name with the function OCID.")
         run_cmd([
             "oci", "fn", "function", "invoke",
             "--function-id", args.function_name,
@@ -67,11 +79,42 @@ def handle_leash(args):
     if args.cloud != "aws":
         print(f"Update LEASHED={args.state} in your {args.cloud.upper()} function environment settings.")
         return
-    run_cmd([
+    if args.timezone is not None:
+        try:
+            ZoneInfo(args.timezone)
+        except (ValueError, ZoneInfoNotFoundError):
+            fail("--timezone must be a valid IANA timezone.")
+    name = args.function_name or "aws-chaos-monkey"
+    result = subprocess.run([
+        "aws", "lambda", "get-function-configuration",
+        "--function-name", name, "--output", "json", "--no-cli-pager",
+    ], text=True, stdout=subprocess.PIPE)
+    if result.returncode:
+        fail("Could not read Lambda configuration; nothing updated.", result.returncode)
+    try:
+        config = json.loads(result.stdout)
+        revision = config["RevisionId"]
+        environment = config.get("Environment", {})
+        variables = environment.get("Variables", {})
+        if (not isinstance(revision, str) or not revision or "Error" in environment
+                or not isinstance(variables, dict)
+                or any(not isinstance(value, str) for value in variables.values())):
+            raise ValueError
+    except (ValueError, KeyError, AttributeError, TypeError):
+        fail("Could not safely read Lambda environment or revision; nothing updated.")
+
+    variables["LEASHED"] = args.state
+    if args.timezone is not None:
+        variables["OPERATOR_TIMEZONE"] = args.timezone
+    # Send the merged environment over stdin and suppress stdout: it can contain webhook secrets.
+    update = subprocess.run([
         "aws", "lambda", "update-function-configuration",
-        "--function-name", args.function_name or "aws-chaos-monkey",
-        "--environment", f"Variables={{LEASHED={args.state},OPERATOR_TIMEZONE={args.timezone},WINDOW_START=09:00,WINDOW_END=16:00}}",
-    ])
+        "--cli-input-json", "file:///dev/stdin", "--query", "LastUpdateStatus", "--no-cli-pager",
+    ], input=json.dumps({"FunctionName": name, "RevisionId": revision,
+                         "Environment": {"Variables": variables}}), text=True, stdout=subprocess.PIPE)
+    if update.returncode:
+        fail("Lambda update was rejected; check the AWS CLI error before retrying.", update.returncode)
+    run_cmd(["aws", "lambda", "wait", "function-updated-v2", "--function-name", name])
 
 
 def handle_dashboard(args):
@@ -102,7 +145,7 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         choices=["termination", "ecs_kill", "latency", "stress", "observability", "security"],
     )
-    drill_p.add_argument("--level", type=int, default=1, choices=[1, 2, 3, 4])
+    drill_p.add_argument("--level", type=int, choices=[1, 2, 3, 4], help="AWS only (AWS default: 1)")
     drill_p.add_argument("--cluster", help="Optional AWS ECS cluster name/ARN filter for ecs_kill")
     drill_p.add_argument("--function-name")
     drill_p.add_argument("--resource-group")
@@ -111,7 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
     leash_p = sub.add_parser("leash", help="Toggle dry-run safety leash (true = dry-run, false = live)")
     leash_p.add_argument("cloud", choices=["aws", "gcp", "azure", "oci"])
     leash_p.add_argument("state", choices=["true", "false"])
-    leash_p.add_argument("--timezone", default="America/Cancun")
+    leash_p.add_argument("--timezone", help="Change the operator timezone; omit to keep it unchanged")
     leash_p.add_argument("--function-name", default="aws-chaos-monkey")
     leash_p.set_defaults(func=handle_leash)
 
