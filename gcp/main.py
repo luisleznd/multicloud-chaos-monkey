@@ -1,4 +1,4 @@
-import os, random
+import json, os, random
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
 import functions_framework
@@ -6,6 +6,15 @@ from google.cloud import compute_v1
 
 @functions_framework.http
 def gcp_chaos_monkey(request):
+    raw = request.get_data() if request is not None else b""
+    if raw:
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict) or set(payload) - {"fault"} or payload.get("fault", "termination") != "termination":
+            return {"status": "rejected", "reason": "GCP accepts only a termination request, without level or cluster options"}, 400
+
     tz = os.environ.get("OPERATOR_TIMEZONE", "America/Cancun")
     now = datetime.now(ZoneInfo(tz))
     s_h, s_m = map(int, os.environ.get("WINDOW_START", "09:00").split(":"))

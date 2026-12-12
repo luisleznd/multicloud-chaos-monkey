@@ -5,6 +5,16 @@ import oci
 from fdk import response
 
 def handler(ctx, data: io.BytesIO = None):
+    raw = data.getvalue() if data is not None else b""
+    if raw:
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict) or set(payload) - {"fault"} or payload.get("fault", "termination") != "termination":
+            body = {"status": "rejected", "reason": "OCI accepts only a termination request, without level or cluster options"}
+            return response.Response(ctx, response_data=json.dumps(body), status_code=400)
+
     tz = os.environ.get("OPERATOR_TIMEZONE", "America/Cancun")
     now = datetime.now(ZoneInfo(tz))
     s_h, s_m = map(int, os.environ.get("WINDOW_START", "09:00").split(":"))

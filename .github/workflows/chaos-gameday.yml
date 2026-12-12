@@ -26,7 +26,7 @@ on:
         options: ["1", "2", "3", "4"]
         default: "1"
       leashed:
-        description: "Keep Safety Leash Enabled (true = dry-run)"
+        description: "AWS only: keep safety leash enabled (true = dry-run)"
         required: true
         type: boolean
         default: true
@@ -68,16 +68,26 @@ jobs:
           provider: ${{ secrets.OCI_OIDC_PROVIDER_OCID }}
       - name: Set AWS Leash
         if: inputs.cloud == 'aws'
-        run: python3 chaos-cli leash aws ${{ inputs.leashed }} --timezone "America/Cancun"
+        env:
+          LEASHED: ${{ inputs.leashed }}
+          FUNCTION_NAME: ${{ vars.aws_FUNCTION_NAME }}
+        run: python3 chaos-cli leash aws "$LEASHED" --function-name "$FUNCTION_NAME"
       - name: Execute Drill
+        env:
+          CLOUD: ${{ inputs.cloud }}
+          FAULT: ${{ inputs.fault }}
+          STRESS_LEVEL: ${{ inputs.stress_level }}
+          CLUSTER_INPUT: ${{ inputs.ecs_cluster }}
+          FUNCTION_NAME: ${{ vars[format('{0}_FUNCTION_NAME', inputs.cloud)] }}
         run: |
-          CLUSTER_ARGS=()
-          if [ -n "${{ inputs.ecs_cluster }}" ]; then
-            CLUSTER_ARGS=(--cluster "${{ inputs.ecs_cluster }}")
+          DRILL_ARGS=()
+          if [ "$CLOUD" = aws ]; then
+            DRILL_ARGS+=(--level "$STRESS_LEVEL")
+          elif [ "$STRESS_LEVEL" != 1 ]; then
+            echo 'Stress level is only supported on AWS; leave it at 1 on other providers.' >&2
+            exit 2
           fi
-          python3 chaos-cli drill ${{ inputs.cloud }} \
-            --fault ${{ inputs.fault }} \
-            --level ${{ inputs.stress_level }} \
-            "${CLUSTER_ARGS[@]}" \
-            --function-name "${{ vars[format('{0}_FUNCTION_NAME', inputs.cloud)] }}" \
-            --resource-group "${{ vars.AZURE_RESOURCE_GROUP || 'chaos-rg' }}"
+          if [ -n "$CLUSTER_INPUT" ]; then
+            DRILL_ARGS+=(--cluster="$CLUSTER_INPUT")
+          fi
+          python3 chaos-cli drill "$CLOUD" --fault "$FAULT" "${DRILL_ARGS[@]}" --function-name "$FUNCTION_NAME"

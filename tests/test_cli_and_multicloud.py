@@ -1,7 +1,9 @@
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
+import subprocess
 import sys
 import types
 from datetime import datetime
@@ -48,22 +50,89 @@ def test_cli_drill_all_clouds_and_ecs_cluster():
         payload = json.loads(cmd[cmd.index("--payload") + 1])
         assert payload == {"fault": "ecs_kill", "stress_level": 3, "ecs_cluster": "prod-ecs"}
 
-        cli.main(["drill", "gcp", "--fault", "termination", "--level", "2"])
-        assert mock_run.call_args.args[0][:3] == ["gcloud", "functions", "call"]
-
-        cli.main(["drill", "azure", "--fault", "termination", "--resource-group", "rg-test"])
-        assert mock_run.call_args.args[0][:4] == ["az", "functionapp", "function", "invoke"]
+        cli.main(["drill", "gcp", "--fault", "termination"])
+        cmd = mock_run.call_args.args[0]
+        assert cmd[:3] == ["gcloud", "functions", "call"]
+        assert json.loads(cmd[cmd.index("--data") + 1]) == {"fault": "termination"}
 
         cli.main(["drill", "oci", "--fault", "termination", "--function-name", "ocid1.fn.test"])
-        assert mock_run.call_args.args[0][:4] == ["oci", "fn", "function", "invoke"]
+        cmd = mock_run.call_args.args[0]
+        assert cmd[:4] == ["oci", "fn", "function", "invoke"]
+        assert json.loads(cmd[cmd.index("--body") + 1]) == {"fault": "termination"}
+
+
+@pytest.mark.parametrize(("args", "message"), [
+    (["azure", "--fault", "termination"], "timer-triggered"),
+    (["gcp", "--fault", "latency"], "only the termination fault"),
+    (["oci", "--fault", "ecs_kill"], "only the termination fault"),
+    (["gcp", "--fault", "termination", "--level", "1"], "--level is not supported"),
+    (["oci", "--fault", "termination", "--cluster", "one"], "--cluster is only supported"),
+    (["aws", "--fault", "termination", "--cluster", "one"], "--cluster is only supported"),
+    (["oci", "--fault", "termination"], "function OCID"),
+])
+def test_cli_rejects_unsupported_drills(args, message, capsys):
+    cli = _load_module_from_path("chaos_cli_mod", "chaos-cli")
+    with patch.object(cli, "run_cmd") as mock_run, pytest.raises(SystemExit) as exc:
+        cli.main(["drill", *args])
+    assert exc.value.code == 2
+    assert message in capsys.readouterr().err
+    mock_run.assert_not_called()
+
+
+@pytest.mark.parametrize("timezone", [None, "UTC"])
+def test_cli_aws_leash_preserves_environment(timezone, capsys):
+    cli = _load_module_from_path("chaos_cli_mod", "chaos-cli")
+    saved = {"LEASHED": "false", "OPERATOR_TIMEZONE": "America/Cancun", "WINDOW_START": "11:00",
+             "WINDOW_END": "13:00", "MIN_HEALTHY_INSTANCES": "8", "MAX_BLAST_PERCENT": "4",
+             "STEALTH_MODE": "true", "ECS_CLUSTER": "staging", "SLACK_WEBHOOK_URL": "test-only-value"}
+    config = {"RevisionId": "known-revision", "Environment": {"Variables": saved}}
+    reads = subprocess.CompletedProcess([], 0, stdout=json.dumps(config))
+    updated = subprocess.CompletedProcess([], 0, stdout="InProgress")
+    args = ["leash", "aws", "true", "--function-name", "custom"]
+    if timezone is not None:
+        args += ["--timezone", timezone]
+    with patch("subprocess.run", side_effect=[reads, updated]) as mocked, patch.object(cli, "run_cmd") as wait:
+        cli.main(args)
+    read, update = mocked.call_args_list
+    assert read.args[0][:5] == ["aws", "lambda", "get-function-configuration", "--function-name", "custom"]
+    assert update.args[0][:3] == ["aws", "lambda", "update-function-configuration"]
+    assert "file:///dev/stdin" in update.args[0]
+    assert saved["SLACK_WEBHOOK_URL"] not in str(update.args[0])
+    assert saved["SLACK_WEBHOOK_URL"] not in capsys.readouterr().out
+    expected = dict(saved, LEASHED="true", OPERATOR_TIMEZONE=timezone or saved["OPERATOR_TIMEZONE"])
+    assert json.loads(update.kwargs["input"]) == {
+        "FunctionName": "custom", "RevisionId": "known-revision", "Environment": {"Variables": expected},
+    }
+    wait.assert_called_once_with(["aws", "lambda", "wait", "function-updated-v2", "--function-name", "custom"])
+
+
+@pytest.mark.parametrize(("status", "stdout"), [
+    (254, ""), (0, "not JSON"), (0, "{}"),
+    (0, '{"RevisionId":"test","Environment":{"Error":{}}}'),
+    (0, '{"RevisionId":"test","Environment":{"Variables":null}}'),
+])
+def test_cli_aws_leash_does_not_write_on_untrusted_read(status, stdout):
+    cli = _load_module_from_path("chaos_cli_mod", "chaos-cli")
+    result = subprocess.CompletedProcess([], status, stdout=stdout)
+    with patch("subprocess.run", return_value=result) as mocked, pytest.raises(SystemExit) as exc:
+        cli.main(["leash", "aws", "true"])
+    assert exc.value.code == (status or 2)
+    assert mocked.call_count == 1
+
+
+def test_cli_aws_leash_does_not_wait_on_rejected_update():
+    cli = _load_module_from_path("chaos_cli_mod", "chaos-cli")
+    read = subprocess.CompletedProcess([], 0, stdout='{"RevisionId":"test"}')
+    rejected = subprocess.CompletedProcess([], 254, stdout="")
+    with patch("subprocess.run", side_effect=[read, rejected]) as mocked, pytest.raises(SystemExit) as exc:
+        cli.main(["leash", "aws", "true"])
+    assert exc.value.code == 254
+    assert mocked.call_count == 2
 
 
 def test_cli_leash_dashboard_and_nonzero_exit(capsys):
     cli = _load_module_from_path("chaos_cli_mod", "chaos-cli")
     with patch.object(cli, "run_cmd") as mock_run:
-        cli.main(["leash", "aws", "false", "--timezone", "UTC"])
-        assert "LEASHED=false" in " ".join(mock_run.call_args.args[0])
-
         cli.main(["dashboard", "--host", "0.0.0.0", "--port", "9090", "--mode", "demo"])
         dash_cmd = mock_run.call_args.args[0]
         assert dash_cmd[1].endswith("dashboard/server.py")
@@ -100,6 +169,13 @@ def test_gcp_handler_guardrails(monkeypatch):
     monkeypatch.setenv("LEASHED", "false")
 
     gcp_mod = _load_module_from_path("gcp_main_test", "gcp/main.py")
+
+    for payload in [b"invalid", b"[]", b'{"fault":"stress"}', b'{"stress_level":2}', b'{"ecs_cluster":"default"}']:
+        request = MagicMock()
+        request.get_data.return_value = payload
+        body, status = gcp_mod.gcp_chaos_monkey(request)
+        assert (body["status"], status) == ("rejected", 400)
+    fake_compute.InstancesClient.assert_not_called()
 
     # Weekend -> skipped
     with patch.object(gcp_mod, "datetime") as mock_dt:
@@ -173,7 +249,11 @@ def test_oci_handler_guardrails(monkeypatch):
     fake_oci.core = types.SimpleNamespace(ComputeClient=mock_compute_cls)
 
     fake_fdk = types.ModuleType("fdk")
-    fake_fdk.response = types.SimpleNamespace(Response=lambda ctx, response_data="": json.loads(response_data))
+    def fake_response(ctx, response_data="", status_code=200):
+        body = json.loads(response_data)
+        return body if status_code == 200 else (body, status_code)
+
+    fake_fdk.response = types.SimpleNamespace(Response=fake_response)
 
     monkeypatch.setitem(sys.modules, "oci", fake_oci)
     monkeypatch.setitem(sys.modules, "fdk", fake_fdk)
@@ -182,6 +262,11 @@ def test_oci_handler_guardrails(monkeypatch):
     monkeypatch.setenv("LEASHED", "false")
 
     oci_mod = _load_module_from_path("oci_func_test", "oci/func.py")
+
+    for payload in [b"invalid", b"[]", b'{"fault":"latency"}', b'{"stress_level":1}', b'{"ecs_cluster":"default"}']:
+        body, status = oci_mod.handler(None, io.BytesIO(payload))
+        assert (body["status"], status) == ("rejected", 400)
+    mock_compute_cls.assert_not_called()
 
     instances = [MagicMock(id=f"ocid1.inst.{i}", freeform_tags={"chaos-enabled": "true"}) for i in range(3)]
     mock_compute_cls.return_value.list_instances.return_value = MagicMock(data=instances)
